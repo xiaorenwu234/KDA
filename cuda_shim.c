@@ -51,6 +51,16 @@ static pid_t g_mypid = 0;
  * are env-tunable (KREX_GATE_SPIN_NS / KREX_GATE_PARK_US). */
 static uint64_t g_gate_spin_ns = 200000ULL;  /* = SPIN_NS (defined below) */
 static uint64_t g_gate_park_us = 500;        /* = PARK_US */
+/* v5 switches (env, read in shim_init before cudart dlsym):
+ *  KREX_SHIM_WATCHER=1       -> opt IN the C drain-watcher thread (default
+ *                              OFF: on a shared non-MPS GPU a background
+ *                              driver-sync thread measurably inflates a
+ *                              colocated timed loop — trading the headline
+ *                              fidelity metric for faster drain).
+ *  KREX_SHIM_NO_SUBMITHOOK=1 -> do not interpose memcpy/memset/graph
+ *                              (launch stays gated == v4 behaviour) */
+static int g_enable_watcher = 0;
+static int g_no_submithook = 0;
 static void *g_cuda_handle = NULL;              /* private libcuda handle */
 
 typedef CUresult (*fn_launch_t)(CUfunction, unsigned, unsigned, unsigned,
@@ -63,6 +73,54 @@ static fn_launchex_t g_real_launchex = NULL;
 static fn_ctxsync_t  g_real_ctxsync  = NULL;
 static volatile long g_n_blocked = 0;   /* launches that had to block */
 static volatile long g_n_gated = 0;     /* total interposed launches  */
+static volatile long g_n_watched = 0;   /* acks written by the C watcher */
+
+/* v5 gate coverage: EVERY submission API is interposed, not just launches.
+ * Copies / memsets / graph launches reach the GPU without a cuLaunchKernel
+ * call, so pre-v5 a sibling could slip work into the holder's timed window
+ * between gated launches (visible in --mode shim, which does not freeze). */
+typedef CUresult (*fn_memcpy_t)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
+typedef CUresult (*fn_memcpy_d2h_t)(void*, CUdeviceptr, size_t, CUstream);
+typedef CUresult (*fn_memcpy_h2d_t)(CUdeviceptr, const void*, size_t, CUstream);
+typedef CUresult (*fn_memset8_t)(CUdeviceptr, unsigned char, size_t, CUstream);
+typedef CUresult (*fn_memset16_t)(CUdeviceptr, unsigned short, size_t, CUstream);
+typedef CUresult (*fn_memset32_t)(CUdeviceptr, unsigned int, size_t, CUstream);
+typedef CUresult (*fn_graphlaunch_t)(CUgraphExec, CUstream);
+static fn_memcpy_t      g_real_memcpy, g_real_memcpy_dtod;
+static fn_memcpy_d2h_t  g_real_memcpy_dtoh;
+static fn_memcpy_h2d_t  g_real_memcpy_htod;
+static fn_memset8_t     g_real_memset_d8;
+static fn_memset16_t    g_real_memset_d16;
+static fn_memset32_t    g_real_memset_d32;
+static fn_graphlaunch_t g_real_graph_launch;
+/* holder pid the C drain-watcher thread acked to; blocks submissions even
+ * while the Python main thread sits in a CPU phase (paper SS4.2: the
+ * driver blocks submissions; it does not wait for phase-boundary acks).
+ * 0 = no local block. */
+static volatile int64_t g_local_block = 0;
+
+/* forward decls (definitions in the gate section below) */
+static CUresult gated_cuLaunchKernel(CUfunction, unsigned, unsigned,
+                                     unsigned, unsigned, unsigned, unsigned,
+                                     unsigned, CUstream, void**, void**);
+static CUresult gated_cuLaunchKernelEx(const void*, CUfunction, void**,
+                                       void**);
+static CUresult gated_cuMemcpyAsync(CUdeviceptr, CUdeviceptr, size_t,
+                                    CUstream);
+static CUresult gated_cuMemcpyDtoDAsync_v2(CUdeviceptr, CUdeviceptr, size_t,
+                                           CUstream);
+static CUresult gated_cuMemcpyDtoHAsync_v2(void*, CUdeviceptr, size_t,
+                                           CUstream);
+static CUresult gated_cuMemcpyHtoDAsync_v2(CUdeviceptr, const void*, size_t,
+                                           CUstream);
+static CUresult gated_cuMemsetD8Async(CUdeviceptr, unsigned char, size_t,
+                                      CUstream);
+static CUresult gated_cuMemsetD16Async(CUdeviceptr, unsigned short, size_t,
+                                       CUstream);
+static CUresult gated_cuMemsetD32Async(CUdeviceptr, unsigned int, size_t,
+                                       CUstream);
+static CUresult gated_cuGraphLaunch(CUgraphExec, CUstream);
+static void *drain_watch_loop(void *arg);
 
 /* --------------------------------------------------- real function ptrs */
 typedef CUresult (*fn_cuLaunchKernel)(CUfunction, unsigned, unsigned, unsigned,
@@ -314,6 +372,9 @@ CUresult cuLaunchKernel(CUfunction f,
                         unsigned bx, unsigned by, unsigned bz,
                         unsigned smem, CUstream stream,
                         void **params, void **extra) {
+    if (g_gate_mode)   /* local call-level blocking, no forwarding ring */
+        return gated_cuLaunchKernel(f, gx, gy, gz, bx, by, bz, smem,
+                                    stream, params, extra);
     if (g_bypass) return real_cuLaunchKernel(f, gx, gy, gz, bx, by, bz,
                                              smem, stream, params, extra);
     struct launch_msg hdr = {
@@ -350,6 +411,7 @@ CUresult cuLaunchKernel(CUfunction f,
 
 CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t n,
                        CUstream stream) {
+    if (g_gate_mode) return gated_cuMemcpyAsync(dst, src, n, stream);
     if (g_bypass) return real_cuMemcpyAsync(dst, src, n, stream);
     struct memcpy_msg m = {.type = MSG_MEMCPY_ASYNC,
                            .dst = dst, .src = src, .size = n,
@@ -362,6 +424,7 @@ CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t n,
 
 CUresult cuMemcpyDtoHAsync_v2(void *dst, CUdeviceptr src, size_t n,
                               CUstream stream) {
+    if (g_gate_mode) return gated_cuMemcpyDtoHAsync_v2(dst, src, n, stream);
     if (g_bypass) return real_cuMemcpyDtoHAsync(dst, src, n, stream);
     struct memcpy_msg m = {.type = MSG_MEMCPY_D2H,
                            .dst = (uint64_t)(uintptr_t)dst, .src = src,
@@ -374,6 +437,7 @@ CUresult cuMemcpyDtoHAsync_v2(void *dst, CUdeviceptr src, size_t n,
 
 CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dst, const void *src, size_t n,
                               CUstream stream) {
+    if (g_gate_mode) return gated_cuMemcpyHtoDAsync_v2(dst, src, n, stream);
     if (g_bypass) return real_cuMemcpyHtoDAsync(dst, src, n, stream);
     struct memcpy_msg m = {.type = MSG_MEMCPY_H2D,
                            .dst = dst, .src = (uint64_t)(uintptr_t)src,
@@ -448,16 +512,24 @@ static void *gate_resolve(const char *name) {
     return NULL;
 }
 
-/* Called at every interposed launch.  Fast path: no holder, or I am the
- * holder -> return immediately (a single volatile load).  Otherwise drain
- * my in-flight GPU work, ack the holder, and block at CALL granularity
- * until the holder releases (or dies).  Re-checks after each release so a
- * back-to-back new holder is honored too. */
+/* Called at every interposed submission.  Fast path: no holder (and no
+ * watcher-local block), or I am the holder -> return immediately (a single
+ * volatile load).  Otherwise drain my in-flight GPU work, ack the holder,
+ * and block at CALL granularity until the holder releases (or dies).
+ * Re-checks after each release so a back-to-back new holder is honored.
+ * v5: g_local_block lets the C drain-watcher's ack also hold the Python
+ * main thread, which may never reach another launch call while the holder
+ * sits in its timed region (it is deep in a CPU phase). */
 static void gate_check(void) {
     if (!g_gate_mode || !g_gate_holder) return;
     for (;;) {
         int64_t h = *g_gate_holder;
-        if (h == 0 || h == (int64_t)g_mypid) return;   /* fast path */
+        if (h == (int64_t)g_mypid) return;   /* I am the holder: never self-block */
+        if (h == 0) {
+            int64_t lb = g_local_block;
+            if (lb == 0 || lb == (int64_t)g_mypid) return;   /* fast path */
+            h = lb;
+        }
         __sync_fetch_and_add(&g_n_blocked, 1);
         /* drain my own in-flight work so the holder sees an idle GPU */
         if (!g_real_ctxsync)
@@ -474,7 +546,7 @@ static void gate_check(void) {
         /* block until THIS holder releases / dies / run stops */
         struct timespec ts_start;
         clock_gettime(CLOCK_MONOTONIC, &ts_start);
-        while (*g_gate_holder == h) {
+        while (*g_gate_holder == h || g_local_block == h) {
             char pp[64];
             snprintf(pp, sizeof pp, "/proc/%lld", (long long)h);
             if (access(pp, F_OK) != 0) break;          /* holder died */
@@ -517,6 +589,131 @@ static CUresult gated_cuLaunchKernelEx(const void *config, CUfunction f,
     return g_real_launchex(config, f, params, extra);
 }
 
+/* ---- v5: gated interposers for the non-launch submission APIs ---- */
+#define GATED_SUBMIT_BODY(sym, realvar, fnty, call)                       \
+    gate_check();                                                         \
+    if (!realvar)                                                         \
+        realvar = (fnty)gate_resolve(sym);                                \
+    if (!realvar) return CUDA_ERROR_UNKNOWN;                              \
+    return realvar call;
+
+static CUresult gated_cuMemcpyAsync(CUdeviceptr d, CUdeviceptr s, size_t n,
+                                    CUstream st) {
+    GATED_SUBMIT_BODY("cuMemcpyAsync", g_real_memcpy, fn_memcpy_t,
+                      (d, s, n, st))
+}
+static CUresult gated_cuMemcpyDtoDAsync_v2(CUdeviceptr d, CUdeviceptr s,
+                                           size_t n, CUstream st) {
+    GATED_SUBMIT_BODY("cuMemcpyDtoDAsync_v2", g_real_memcpy_dtod,
+                      fn_memcpy_t, (d, s, n, st))
+}
+static CUresult gated_cuMemcpyDtoHAsync_v2(void *d, CUdeviceptr s, size_t n,
+                                           CUstream st) {
+    GATED_SUBMIT_BODY("cuMemcpyDtoHAsync_v2", g_real_memcpy_dtoh,
+                      fn_memcpy_d2h_t, (d, s, n, st))
+}
+static CUresult gated_cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s,
+                                           size_t n, CUstream st) {
+    GATED_SUBMIT_BODY("cuMemcpyHtoDAsync_v2", g_real_memcpy_htod,
+                      fn_memcpy_h2d_t, (d, s, n, st))
+}
+static CUresult gated_cuMemsetD8Async(CUdeviceptr d, unsigned char c,
+                                       size_t n, CUstream st) {
+    GATED_SUBMIT_BODY("cuMemsetD8Async", g_real_memset_d8, fn_memset8_t,
+                      (d, c, n, st))
+}
+static CUresult gated_cuMemsetD16Async(CUdeviceptr d, unsigned short c,
+                                        size_t n, CUstream st) {
+    GATED_SUBMIT_BODY("cuMemsetD16Async", g_real_memset_d16, fn_memset16_t,
+                      (d, c, n, st))
+}
+static CUresult gated_cuMemsetD32Async(CUdeviceptr d, unsigned int c,
+                                        size_t n, CUstream st) {
+    GATED_SUBMIT_BODY("cuMemsetD32Async", g_real_memset_d32, fn_memset32_t,
+                      (d, c, n, st))
+}
+static CUresult gated_cuGraphLaunch(CUgraphExec gh, CUstream st) {
+    GATED_SUBMIT_BODY("cuGraphLaunch", g_real_graph_launch, fn_graphlaunch_t,
+                      (gh, st))
+}
+
+/* -------------------------------------------------- drain watcher (v5) */
+/* Paper SS4.2 driver semantics: blocking submissions must not depend on
+ * the tenant reaching a Python phase boundary.  A sibling deep in a CPU
+ * phase (import/triton compile) never hits gate_check, so the holder used
+ * to wait on its phase-boundary ack (drain p95 0.34-0.85s, tail 6.12s).
+ * This GIL-free C thread sees the drain request within ~1ms, blocks the
+ * process's submissions (g_local_block + the gate page the holder already
+ * published), drains in-flight work and acks.  Double sync: a submission
+ * that raced past gate_check microseconds before the block flag lands is
+ * enqueued (and covered) by the second sync after a short gap.  The block
+ * is held until the request file disappears (holder exit clears the gate
+ * page BEFORE deleting the request, so the main thread resumes only after
+ * the region truly ends). */
+static long read_pid_file(const char *p) {
+    FILE *f = fopen(p, "r");
+    if (!f) return -1;
+    long v = -1;
+    if (fscanf(f, "%ld", &v) != 1) v = -1;
+    fclose(f);
+    return v;
+}
+
+static void *drain_watch_loop(void *arg) {
+    (void)arg;
+    char reqpath[512], stoppath[512], ackpath[512], pp[64];
+    snprintf(reqpath, sizeof reqpath, "%s/drain.request", g_run_dir);
+    snprintf(stoppath, sizeof stoppath, "%s/STOP", g_run_dir);
+    int64_t acked = 0;
+    for (;;) {
+        long holder = read_pid_file(reqpath);
+        int stop = access(stoppath, F_OK) == 0;
+        if (holder > 0 && holder != (long)g_mypid && !stop) {
+            g_local_block = holder;   /* track the live request every cycle */
+            if (acked != holder) {
+                snprintf(pp, sizeof pp, "/proc/%ld", holder);
+                if (access(pp, F_OK) == 0) {
+                    if (!g_real_ctxsync)
+                        g_real_ctxsync =
+                            (fn_ctxsync_t)gate_resolve("cuCtxSynchronize");
+                    if (g_real_ctxsync) {
+                        g_real_ctxsync();
+                        usleep(2000);
+                        g_real_ctxsync();
+                    }
+                    snprintf(ackpath, sizeof ackpath,
+                             "%s/drain.ack.%d.%ld",
+                             g_run_dir, (int)g_mypid, holder);
+                    if (access(ackpath, F_OK) != 0) {
+                        FILE *f = fopen(ackpath, "w");
+                        if (f) { fputs("idle", f); fclose(f); }
+                    }
+                    __sync_fetch_and_add(&g_n_watched, 1);
+                    acked = holder;
+                }
+            }
+        } else {
+            /* no request / I am the holder / shutting down: never self-block.
+             * Clearing on holder==mypid is what stops a process that just
+             * took the gate from blocking itself with a stale g_local_block
+             * left from being a sibling under the previous holder. */
+            g_local_block = 0;
+            if (holder <= 0 || stop) acked = 0;
+        }
+        /* Adaptive cadence: the polling thread itself is CPU noise, and the
+         * evalcore timing protocol syncs inside each event window, so a
+         * 1ms wakeup lands in a sibling's/our own timed loop and inflates
+         * measured GPU time.  Poll fast only while a drain request is
+         * pending and I still must react to it; go long-sleep while I hold
+         * the gate (in my timed region), while already acked (holder owns
+         * the GPU, nothing to do), or when idle with no requester. */
+        int quick = (holder > 0 && holder != (long)g_mypid && !stop &&
+                     acked != holder);
+        usleep(quick ? 1000 : 20000);
+    }
+    return NULL;
+}
+
 /* ---- dlsym interposition ----
  * cudart/triton dlopen libcuda with RTLD_LOCAL and resolve symbols via
  * dlsym on that private handle, bypassing LD_PRELOAD PLT interposition.
@@ -548,6 +745,43 @@ void *dlsym(void *handle, const char *symbol) {
         if (strcmp(symbol, "cuLaunchKernelEx") == 0) {
             if (r) g_real_launchex = (fn_launchex_t)r;
             return (void *)gated_cuLaunchKernelEx;
+        }
+        /* v5: remaining submission APIs (see coverage note above); the
+         * memcpy/memset/graph interposers are gated behind an ablation
+         * switch so we can attribute their timing impact. */
+        if (!g_no_submithook) {
+        if (strcmp(symbol, "cuMemcpyAsync") == 0) {
+            if (r) g_real_memcpy = (fn_memcpy_t)r;
+            return (void *)gated_cuMemcpyAsync;
+        }
+        if (strcmp(symbol, "cuMemcpyDtoDAsync_v2") == 0) {
+            if (r) g_real_memcpy_dtod = (fn_memcpy_t)r;
+            return (void *)gated_cuMemcpyDtoDAsync_v2;
+        }
+        if (strcmp(symbol, "cuMemcpyDtoHAsync_v2") == 0) {
+            if (r) g_real_memcpy_dtoh = (fn_memcpy_d2h_t)r;
+            return (void *)gated_cuMemcpyDtoHAsync_v2;
+        }
+        if (strcmp(symbol, "cuMemcpyHtoDAsync_v2") == 0) {
+            if (r) g_real_memcpy_htod = (fn_memcpy_h2d_t)r;
+            return (void *)gated_cuMemcpyHtoDAsync_v2;
+        }
+        if (strcmp(symbol, "cuMemsetD8Async") == 0) {
+            if (r) g_real_memset_d8 = (fn_memset8_t)r;
+            return (void *)gated_cuMemsetD8Async;
+        }
+        if (strcmp(symbol, "cuMemsetD16Async") == 0) {
+            if (r) g_real_memset_d16 = (fn_memset16_t)r;
+            return (void *)gated_cuMemsetD16Async;
+        }
+        if (strcmp(symbol, "cuMemsetD32Async") == 0) {
+            if (r) g_real_memset_d32 = (fn_memset32_t)r;
+            return (void *)gated_cuMemsetD32Async;
+        }
+        if (strcmp(symbol, "cuGraphLaunch") == 0) {
+            if (r) g_real_graph_launch = (fn_graphlaunch_t)r;
+            return (void *)gated_cuGraphLaunch;
+        }
         }
         if (strcmp(symbol, "cuCtxSynchronize") == 0) {
             if (r) g_real_ctxsync = (fn_ctxsync_t)r;
@@ -581,6 +815,8 @@ static void shim_init(void) {
         if (sp && *sp) g_gate_spin_ns = strtoull(sp, NULL, 10);
         const char *pk = getenv("KREX_GATE_PARK_US");
         if (pk && *pk) g_gate_park_us = strtoull(pk, NULL, 10);
+        if (getenv("KREX_SHIM_WATCHER")) g_enable_watcher = 1;
+        if (getenv("KREX_SHIM_NO_SUBMITHOOK")) g_no_submithook = 1;
         const char *rd = getenv("KREX_RUN_DIR");
         if (rd) snprintf(g_run_dir, sizeof g_run_dir, "%s", rd);
         char pname[160];
@@ -594,6 +830,14 @@ static void shim_init(void) {
                 g_gate_base = base;
                 g_gate_holder = (volatile int64_t *)base;
                 g_gate_mode = 1;
+                pthread_t wth;
+                if (g_enable_watcher &&
+                    pthread_create(&wth, NULL, drain_watch_loop, NULL) == 0)
+                    pthread_detach(wth);
+                else if (g_enable_watcher)
+                    fprintf(stderr, "[shim] drain watcher thread failed to "
+                                    "start; falling back to call-boundary "
+                                    "acks only\n");
                 if (g_verbose)
                     fprintf(stderr, "[shim] gate mode active pid=%d page=%s\n",
                             (int)g_mypid, gs);
@@ -637,8 +881,9 @@ static void shim_init(void) {
 __attribute__((destructor))
 static void shim_fini(void) {
     if (g_gate_mode) {
-        fprintf(stderr, "[shim] gate pid=%d interposed_launches=%ld blocked=%ld\n",
-                (int)g_mypid, g_n_gated, g_n_blocked);
+        fprintf(stderr, "[shim] gate pid=%d interposed_submits=%ld "
+                        "blocked=%ld watcher_acks=%ld\n",
+                (int)g_mypid, g_n_gated, g_n_blocked, g_n_watched);
         if (g_gate_base && g_gate_base != MAP_FAILED) munmap(g_gate_base, 4096);
     }
     if (!g_bypass) {

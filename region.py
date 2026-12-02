@@ -35,6 +35,27 @@ import signal
 import time
 
 
+def sig_tree(pid, sig):
+    """Signal a sibling's process GROUP when it leads one (paper SS4.2
+    freezes the sibling process TREE: ctxproc calls os.setpgrp() at startup
+    so its compile descendants -- ninja/ptxas -- are covered too; before
+    v5 SIGSTOP hit the bare pid and left those children running). Falls
+    back to the bare pid when it is not a group leader, so processes that
+    never called setpgrp keep the old per-process semantics."""
+    try:
+        with open(f'/proc/{pid}/stat') as f:
+            pgrp = int(f.read().rsplit(') ', 1)[1].split()[2])
+    except (OSError, IndexError, ValueError):
+        pgrp = None
+    try:
+        if pgrp == pid:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+
+
 class RegionRuntime:
     def __init__(self, run_dir, mode, reserved_cpus=()):
         self.dir = run_dir
@@ -125,15 +146,22 @@ class RegionRuntime:
 
     # ---- holder side: critical region ---------------------------------
     def _wait_acks(self, sibs, timeout=120.0):
+        """Wait for every sibling's ack and return the full sibling set.
+        The set is RE-SCANNED while waiting: a context that registers after
+        the enter() snapshot (late respawn mid-run) also has to drain and
+        get frozen, otherwise its GPU submissions contaminate the timed
+        region (pre-v5 snapshot race)."""
         t0 = time.time()
+        known = set(sibs)
         while True:
-            missing = [p for p in sibs
+            known.update(self.siblings())
+            missing = [p for p in known
                        if not os.path.exists(os.path.join(
                            self.dir, f'drain.ack.{p}.{self.pid}'))]
             if not missing:
-                return True
+                return sorted(known)
             if time.time() - t0 > timeout:
-                return False
+                return None
             time.sleep(0.005)
 
     def _cleanup_entry(self, sibs):
@@ -170,38 +198,54 @@ class RegionRuntime:
                 time.sleep(0.005)
         self._gate_file = lf
         gate_wait = time.time() - t0
-        if self.mode == 'shim' and self.gate is not None:
-            # publish holder so siblings' shim launch hooks block at call
-            # granularity (driver-level equivalent of the drain request)
-            self.gate.set_holder(self.pid)
-            self.gate.bump_epoch()
-        sibs = self.siblings()
-        t1 = time.time()
-        if sibs:
+        # Everything after the flock acquire must release it on failure:
+        # a leaked flock (e.g. drain-ack timeout) self-deadlocks the SAME
+        # process on its next enter(), since flock is per open-file-
+        # description and a fresh open() cannot take the lock it still holds.
+        sibs = []
+        try:
+            if self.mode == 'shim' and self.gate is not None:
+                # publish holder so siblings' shim launch hooks block at call
+                # granularity (driver-level equivalent of the drain request)
+                self.gate.set_holder(self.pid)
+                self.gate.bump_epoch()
+            sibs = self.siblings()
+            t1 = time.time()
+            # request always published (even for an empty snapshot): the
+            # dynamic _wait_acks rescan admits late-registered siblings
             with open(self.drain_path, 'w') as f:
                 f.write(str(self.pid))
-            ok = self._wait_acks(sibs)
-            if not ok:
-                self._cleanup_entry(sibs)
-                fcntl.flock(lf, fcntl.LOCK_UN)
-                lf.close()
+            drained = self._wait_acks(sibs)
+            if drained is None:
                 raise TimeoutError('region entry: siblings failed to drain')
-        drain_s = time.time() - t1
-        if self.mode in ('krex', 'krex_nf', 'shim'):
-            if self.mode == 'krex' or self._freeze:
-                for p in sibs:
-                    try:
-                        os.kill(p, signal.SIGSTOP)
-                    except ProcessLookupError:
-                        pass
-            if self.reserved:
-                self._orig_affinity = os.sched_getaffinity(0)
-                os.sched_setaffinity(0, self.reserved)
-        import torch
-        torch.cuda.synchronize()
-        from evalcore import clear_l2_cache
-        clear_l2_cache()
-        torch.cuda.synchronize()
+            sibs = drained
+            drain_s = time.time() - t1
+            if self.mode in ('krex', 'krex_nf', 'shim'):
+                if self.mode == 'krex' or self._freeze:
+                    for p in sibs:
+                        sig_tree(p, signal.SIGSTOP)
+                if self.reserved:
+                    self._orig_affinity = os.sched_getaffinity(0)
+                    os.sched_setaffinity(0, self.reserved)
+            import torch
+            torch.cuda.synchronize()
+            from evalcore import clear_l2_cache
+            clear_l2_cache()
+            torch.cuda.synchronize()
+        except BaseException:
+            # v5: clean THIS attempt's sibling set; the pre-v5 expression
+            # preferred the stale previous _sibs when sibs was empty, so a
+            # retry could pass _wait_acks on leftover acks undrained.
+            self._cleanup_entry(sibs if sibs else getattr(self, '_sibs', []))
+            if self.mode == 'shim' and self.gate is not None:
+                self.gate.set_holder(0)
+            if self._orig_affinity is not None:
+                os.sched_setaffinity(0, self._orig_affinity)
+                self._orig_affinity = None
+            fcntl.flock(lf, fcntl.LOCK_UN)
+            lf.close()
+            self._gate_file = None
+            raise
         self.last_entry = {'gate_wait_s': gate_wait, 'drain_s': drain_s,
                            'n_siblings': len(sibs)}
         self._sibs = sibs
@@ -217,10 +261,7 @@ class RegionRuntime:
         if self.mode == 'shim':
             if self._freeze:
                 for p in sibs:   # thaw BEFORE clearing holder (krex ordering)
-                    try:
-                        os.kill(p, signal.SIGCONT)
-                    except ProcessLookupError:
-                        pass
+                    sig_tree(p, signal.SIGCONT)
             if self.gate is not None:
                 self.gate.set_holder(0)  # wake call-blocked siblings
             if self._orig_affinity is not None:
@@ -229,10 +270,7 @@ class RegionRuntime:
         elif self.mode in ('krex', 'krex_nf'):
             if self.mode == 'krex':
                 for p in sibs:
-                    try:
-                        os.kill(p, signal.SIGCONT)
-                    except ProcessLookupError:
-                        pass
+                    sig_tree(p, signal.SIGCONT)
             if self._orig_affinity is not None:
                 os.sched_setaffinity(0, self._orig_affinity)
                 self._orig_affinity = None
@@ -275,8 +313,8 @@ def recover(run_dir):
         for fn in os.listdir(procs_dir):
             if fn.endswith('.pid'):
                 try:
-                    os.kill(int(fn[:-4]), signal.SIGCONT)
-                except (ProcessLookupError, ValueError):
+                    sig_tree(int(fn[:-4]), signal.SIGCONT)
+                except ValueError:
                     pass
     # clear the call-level gate holder too (shim mode) so blocked launches
     # wake even if they missed the /proc liveness check

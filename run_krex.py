@@ -281,12 +281,59 @@ def run_native(args, stream, rundir):
     return wall, n_ok
 
 
+# ------------------------------------------------- memory-aware admission
+VRAM_MB = 32607          # RTX 5090
+
+
+def load_demand(stream, overrides):
+    """Per-command VRAM demand (MB), same basis as motivation/sim_mem.py:
+    smoke mem_peak_mb; missing entries imputed with the same-band median
+    (fallback 953.0).  Returns (demand, n_imputed)."""
+    smoke = {}
+    for f in ('runs/main/smoke.jsonl', 'runs/main2/smoke.jsonl'):
+        p = os.path.join(HERE, f)
+        if not os.path.exists(p):
+            continue
+        for ln in open(p):
+            try:
+                e = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if e.get('mem_peak_mb'):
+                smoke[e['id']] = e['mem_peak_mb']
+    smoke.update(overrides or {})
+    by_band = {}
+    for c in stream:
+        m = smoke.get(c['id'])
+        if m:
+            by_band.setdefault(c.get('band'), []).append(m)
+    band_med = {b: sorted(v)[len(v) // 2] for b, v in by_band.items()}
+    demand, n_imp = {}, 0
+    for c in stream:
+        m = smoke.get(c['id'])
+        if m is None:
+            m = band_med.get(c.get('band'), 953.0)
+            n_imp += 1
+        demand[c['cmd_idx']] = float(m)
+    return demand, n_imp
+
+
 def run_pool(args, stream, rundir):
     K = args.concurrency
     mode = args.mode
     # leave ~4GB headroom for warmer + fragmentation; small pools get a
-    # generous cap (big-reference tasks need up to ~8GB)
-    mem_frac = min(0.25, 0.85 / K)
+    # generous cap (big-reference tasks need up to ~8GB).  With --admission
+    # the dispatcher enforces a SHARED VRAM budget instead, so the pool may
+    # use the whole 0.85 envelope per process (paper SS4.3 admission).
+    budget_mb = 0.0
+    demand = {}
+    if args.admission:
+        demand, n_imp = load_demand(stream, None)
+        budget_mb = float(args.mem_budget_mb)
+        mem_frac = 0.85
+    else:
+        n_imp = 0
+        mem_frac = min(0.25, 0.85 / K)
     shim_so = os.path.join(HERE, 'libcuda_shim.so')
 
     def client_env(ctx_id):
@@ -350,10 +397,35 @@ def run_pool(args, stream, rundir):
     n_ok = 0
     t_first = None
     last_watch = 0.0
+    inuse = 0.0
+    peak_inuse = 0.0
+    n_forced = 0
     while pending or inflight:
         while free and pending:
-            cmd = pending.pop(0)
-            ci = free.pop(0)
+            if budget_mb > 0:
+                # backfill first-fit (paper SS4.3 admission): admit the
+                # earliest pending command whose demand fits the free
+                # budget; if the pool is idle, admit head anyway (forward
+                # progress even for a command bigger than the budget).
+                ci = free.pop(0)
+                pick = 0
+                for i, c in enumerate(pending):
+                    if inuse + demand[c['cmd_idx']] <= budget_mb:
+                        pick = i
+                        break
+                if pick == 0 and inuse > 0 and \
+                        inuse + demand[pending[0]['cmd_idx']] > budget_mb:
+                    free.insert(0, ci)   # head doesn't fit, ctx stays idle
+                    break
+                cmd = pending.pop(pick)
+                if inuse == 0 and \
+                        demand[cmd['cmd_idx']] > budget_mb:
+                    n_forced += 1
+                inuse += demand[cmd['cmd_idx']]
+                peak_inuse = max(peak_inuse, inuse)
+            else:
+                cmd = pending.pop(0)
+                ci = free.pop(0)
             job = {**cmd, 'trials': args.trials, 'run_dir': rundir,
                    'ctx_id': ci}
             jp = os.path.join(rundir, f'job-{cmd["cmd_idx"]}.json')
@@ -388,6 +460,8 @@ def run_pool(args, stream, rundir):
                    **it['cmd'], **r}
             resf.write(json.dumps(rec) + '\n')
             resf.flush()
+            if budget_mb > 0:
+                inuse -= demand[it['cmd']['cmd_idx']]
             n_ok += bool(r.get('correct'))
             print(f'  {mode} K{K} ctx{ci} {it["cmd"]["cmd_idx"]:3d} '
                   f'{it["cmd"]["id"]}: {r.get("mean_ms", float("nan")):.4f} ms '
@@ -441,7 +515,15 @@ def run_pool(args, stream, rundir):
             p.kill()
     for log in ctx_logs:
         log.close()
-    return wall, n_ok, pool_start_s
+    admission_stats = None
+    if budget_mb > 0:
+        admission_stats = {
+            'budget_mb': int(budget_mb),
+            'n_imputed_demand': n_imp,
+            'peak_inuse_mb': round(peak_inuse, 1),
+            'n_forced_over_budget': n_forced,
+        }
+    return wall, n_ok, pool_start_s, admission_stats
 
 
 def run(args):
@@ -472,8 +554,15 @@ def run(args):
         if args.mode == 'native':
             wall, n_ok = run_native(args, stream, rundir)
         else:
-            wall, n_ok, pool_start_s = run_pool(args, stream, rundir)
+            wall, n_ok, pool_start_s, adm = run_pool(args, stream, rundir)
             extra['pool_start_s'] = pool_start_s
+            if adm is not None:
+                n_oom = 0
+                for ln in open(os.path.join(rundir, 'results.jsonl')):
+                    if 'out of memory' in json.loads(ln).get('error', ''):
+                        n_oom += 1
+                adm['n_oom'] = n_oom
+                extra['admission'] = adm
     finally:
         if warmer is not None:
             open(os.path.join(rundir, 'STOP_WARM'), 'w').close()
@@ -522,6 +611,14 @@ def main():
     rp.add_argument('--limit', type=int, default=0)
     rp.add_argument('--shim', action='store_true',
                     help='enable call-level CUDA driver shim (LD_PRELOAD)')
+    rp.add_argument('--admission', action='store_true',
+                    help='memory-aware admission: shared VRAM budget with '
+                         'backfill first-fit dispatch (paper SS4.3) instead '
+                         'of static 0.85/K per-process caps')
+    rp.add_argument('--mem-budget-mb', type=int,
+                    default=int(0.85 * VRAM_MB),
+                    help='shared VRAM budget for --admission '
+                         f'(default 0.85*{VRAM_MB}MB)')
     rp.add_argument('--cold-cache', action='store_true',
                     help='motivation dir 1: fresh compilation caches so '
                          'every command pays full JIT cost')

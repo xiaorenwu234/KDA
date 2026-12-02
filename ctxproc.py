@@ -140,6 +140,13 @@ def main():
     ap.add_argument('--shim', action='store_true',
                     help='start call-level CUDA shim host thread')
     args = ap.parse_args()
+    # paper SS4.2 freezes sibling process TREES: lead our own group so the
+    # holder's SIGSTOP/SIGCONT (region.sig_tree) also covers compile
+    # descendants (ninja/ptxas) spawned under this ctxproc. Side effect:
+    # terminal Ctrl-C no longer reaches us -- the parent-death check in the
+    # main loop covers dispatcher interruption instead.
+    os.setpgrp()
+    parent = os.getppid()
     os.sched_setaffinity(0, SLICE_CPUS)  # confine tenant to its GPU slice
     torch.cuda.init()
     torch.cuda.set_per_process_memory_fraction(args.mem_frac)
@@ -165,6 +172,8 @@ def main():
         f.write(str(os.getpid()))
     stop = os.path.join(args.run_dir, 'STOP')
     while not os.path.exists(stop):
+        if os.getppid() != parent:
+            break  # dispatcher died (Ctrl-C etc.); exit instead of lingering
         rt.poll_drain()
         job = req.recv(timeout=0.05)
         if job is None:

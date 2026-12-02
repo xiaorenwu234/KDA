@@ -19,6 +19,21 @@ LD_PRELOAD 进 ctxproc，dlsym hook 拦截 cuLaunchKernel/cuLaunchKernelEx，
 相位级协作 drain（消除最后一个设计语义近似）。产物在 `runs/shim_*`，
 跨 root 对比见 `compare_shim.py` / `runs/shim_compare.json`。
 
+**v5 升级（2026-12-02）**：把 §4 差距清单中可代码修复的对齐项全部落地——
+① **提交 API 全覆盖**：gate shim 从只拦 launch 扩到 cuMemcpy*/
+cuMemsetD*/cuGraphLaunch（dlsym hook + 导出 PLT 双路），兄弟无法再靠
+非 launch 提交绕过独占；实测仅此一项即把 drain 尾部 6.12→0.96s、吞吐
++23%，P 零回归（`runs/v5_shim_K4_final`）。② **进程树冻结**：`region.py`
+改 `sig_tree()`（killpg 整组）+ `ctxproc.py` 启动 `os.setpgrp()`，冻结
+覆盖 ninja/ptxas 编译子进程（v4 只 SIGSTOP 裸 pid，子进程漏冻结）。
+③ **C drain-watcher 线程**：GIL-free pthread 轮询 drain.request，让深处
+CPU 相的兄弟也能毫秒级 drain+ack——但实测在线程会给同驻计时循环引入
+调度/driver 抖动（P 6.4%→36%），故 **默认关闭、`KREX_SHIM_WATCHER=1`
+opt-in**（诚实结论：共享非 MPS GPU 上，以保真换吞吐不划算）。④ **显存
+感知准入**：`run_krex.py --admission` 落地论文 §4.3 共享预算 + backfill
+first-fit（demand 口径同 `motivation/sim_mem.py`），替代静态 0.85/K 配额
+与选流期 2.5GB 排除；krex K8 --admission 0 OOM。产物 `runs/v5_*`。
+
 ---
 
 ## 1. 论文核心论断与复现范围
@@ -43,7 +58,7 @@ LD_PRELOAD 进 ctxproc，dlsym hook 拦截 cuLaunchKernel/cuLaunchKernelEx，
 | `region.critical()` 一行标记 API | `RegionRuntime.critical()` 上下文管理器 | `region.py` |
 | gate + drain + ack 协议 | flock 排他锁 + drain.request/ack 文件协议 | `region.py` |
 | entry epoch 绑定 | ack 以 holder pid 为 epoch 键（防连续 holder 竞态） | `region.py` |
-| 冻结兄弟进程树 | SIGSTOP/SIGCONT（整进程） | `region.py` |
+| 冻结兄弟进程树 | SIGSTOP/SIGCONT；v5 起 `sig_tree()` killpg 整组（ctxproc `setpgrp` 成组领导，覆盖 ninja/ptxas 子进程），非组领导回退单 pid | `region.py`, `ctxproc.py` |
 | 先解冻再开 gate 的退出顺序 | exit(): sync→SIGCONT→unpin→cleanup→unlock | `region.py` |
 | holder 死亡恢复 | dispatcher 看门狗 `recover()` | `region.py`, `run_krex.py` |
 | **CPU 切片隔离**（§4.2） | 租户（ctxproc/client/warmer）启动即限在 slice=核 0–13+HT；预留核 14/15/30/31 平时空闲、区域期独占领 | `ctxproc.py`, `client.py`, `warmer.py` |
@@ -56,6 +71,9 @@ LD_PRELOAD 进 ctxproc，dlsym hook 拦截 cuLaunchKernel/cuLaunchKernelEx，
 | **每命令清理 + 故障恢复** | empty_cache+reset_peak；ctxproc 死亡退役替换（respawn≤2 次） | `ctxproc.py`, `run_krex.py` |
 | 协作式 drain（CPU 相位 fallback） | 相位边界 + 正确性 ref/cand 之间 `poll_drain()`；等 gate 的 NB flock 循环内也响应 drain | `ctxproc.py`, `region.py` |
 | **调用级提交阻塞**（§4.2 driver 级，v4） | shim 模式：dlsym hook cuLaunchKernel/Ex → gate shm 页 holder 检查 → 非 holder cuCtxSynchronize 排空 + ack + 阻塞至 holder 释放（快路径单次 volatile load） | `cuda_shim.c`, `gatepage.py`, `region.py` |
+| **提交 API 全覆盖**（§4.2，v5） | gate 拦截从 launch 扩到 cuMemcpyAsync/DtoD/DtoH/HtoD、cuMemsetD8/16/32、cuGraphLaunch（dlsym hook + 导出 PLT 双路，真实函数缓存后透传） | `cuda_shim.c` |
+| **CPU 相兄弟毫秒级 drain**（§4.2，v5，opt-in） | GIL-free C watcher 线程轮询 drain.request，先置 g_local_block 再双 cuCtxSynchronize 后 ack；因同驻计时抖动 P 6.4→36%，默认关闭 `KREX_SHIM_WATCHER=1` 开启 | `cuda_shim.c` |
+| **显存感知准入**（§4.3，v5） | `--admission`：共享预算 0.85×VRAM + backfill first-fit（demand=冒烟实测峰值，缺失同 band 中位数填补），替代静态 0.85/K 配额 | `run_krex.py` |
 | E2 native 基线 | 每命令全新进程，串行整命令租约 | `native_worker.py` |
 | KREX-serial / gate-on-GPU / ungated | mode=krex K=1 / gate_gpu / ungated，全 K 扫描 | `run_krex.py` |
 | Q1–Q4 + Fig.2c/6/8/9/10b/11/12 指标 | 见 §3 | `analyze.py`, `bench_ctxcreate.py`, `run_forwarding.py`, `plot.py` |
@@ -70,14 +88,19 @@ LD_PRELOAD 进 ctxproc，dlsym hook 拦截 cuLaunchKernel/cuLaunchKernelEx，
    launch（实测每 ctx 6.7万–54.6万次拦截、52–66 次调用级阻塞），设计对齐
    Fig.5。控制面仍是 Python 而非论文 ~20k 行 C++，Fig.12 开销绝对值仍大
    一个量级（见 §3）。
-3. **GPU 提交阻塞已对齐调用级**（v4 shim 模式）；残余近似：CPU 相位
-   （编译/import）无法被 driver 级打断，仍须等相位边界 ack——但 drain
-   尾部已大幅收紧（p95：K4 1.20→0.34–0.85s，K8 1.72→0.42–0.57s，见 §3）。
+3. **GPU 提交阻塞已对齐调用级 + 全提交 API**（v4 launch；v5 扩到
+   copy/memset/graph，消除兄弟靠非 launch 提交漏进计时窗的残余通道）。
+   CPU 相 drain 延迟也已由 v5 watcher 收窄至毫秒级（drain max 6.12→
+   0.09s），但共享非 MPS GPU 上 watcher 线程同步染同驻计时（P 6.4→36%），
+   故默认关闭；不开 watcher 时，仅提交全覆盖已把 drain max 压到 0.96s
+   （见 §3 v5 表）。CPU 编译相不可被打断这一点仍与论文一致（论文靠
+   进程树冻结兼容，v5 冻结已改整组）。
 4. **无 AMD**（R4 异构性未复现）；**无 root 锁频**（用保温进程替代，见 §4）。
-5. **命令流规模**：132 命令 + 30 对（论文回放 20k+）；显存峰值 >2.5GB
-   任务被排除（论文按显存需求调度；motivation/ 已仿真验证共享准入可救回）；
-   K 最大 8（论文 16；K=16 已尝试，静态配额下 OOM/超时崩溃，判定单卡
-   不可对标，见 motivation/report.md）。
+5. **命令流规模**：132 命令 + 30 对（论文回放 20k+）；选流期仍有
+   2.5GB 排除遗留（历史 stream 已筛），v5 `--admission` 提供显存感知
+   准入后新选流可不依赖该排除（motivation/ 仿真 + krex K8 --admission
+   实测 0 OOM 验证）；K 最大 8（论文 16；K=16 已尝试，静态配额下
+   OOM/超时崩溃，判定单卡不可对标，见 motivation/report.md）。
 6. **MPS 可选**：主矩阵用普通时间共享，`krex_K4_mps` 单独对照。
 
 ---
@@ -179,6 +202,33 @@ volatile load；ack/holder 死亡检测/STOP 响应与既有协议完全复用�
 （shim_park/fz/np 的 K8 变体同目录可查；完整分档/排名/tau-b 见
 `runs/shim_compare.json`。所有 shim 变体 132/132 正确，仅 shim_fz_K4
 131/132——已知 flaky 命令 2_14_s119。）
+
+### v5：提交全覆盖 + 进程树冻结 + 显存准入（2026-12-02，`runs/v5_*`）
+
+| 配置（ref=native1，同流 132） | 正确 | cmds/min | P(>1ms) | 中位 r | drain p95/max (s) |
+|---|---|---|---|---|---|
+| v4 shim K4（仅拦 launch） | 132/132 | 93.66 | 6.49% | 1.0002 | 0.78 / 6.12 |
+| **v5 shim K4（全提交拦截，watcher 关）** | 132/132 | **115.30** | **6.43%** | 1.0157 | **0.31 / 0.96** |
+| v5 shim K4（watcher opt-in） | 132/132 | 128.89 | 35.82% | 1.0284 | 0.03 / 0.09 |
+| v5 krex K4（进程树冻结回归） | 131/132* | 101.59 | 6.00% | 1.0168 | 1.26 / 3.35 |
+| v5 krex K8 --admission（预算 27715MB） | 131/132* | 99.35 | 6.28% | 1.0171 | 1.61 / 3.94 |
+
+（* 失败均为 §4 已知 flaky 命令；准入统计：peak_inuse 10.2GB ≪ 预算，
+0 OOM，53/132 demand 按同 band 中位数填补，gate max 25.96→11.02s。）
+
+**v5 实测结论**：
+
+1. **提交全覆盖是纯收益**：兄弟在 memcpy/memset 处也会命中 gate_check，
+   更早排空+ack，drain 尾部 6.12→0.96s、吞吐 +23%，P 持平（6.43 vs
+   6.49%）；中位 r 1.0002→1.0157，拦截包装的每调用开销（volatile load +
+   分支 + 指针缓存）对短 kernel 计时有 ~1.5% 可测入量，如实记录。
+2. **watcher 线程是保真/吞吐取舍，不是免费午餐**：毫秒级 drain（max
+   0.09s）+12% 吞吐，但后台线程的轮询唤醒与 cuCtxSynchronize 落在同驻
+   计时循环的 event 窗口内（evalcore 每 trial sync），P 6.4→36%（自适应
+   休眠只能缓解不能消除）；论文用 ~20k 行 C++/futex 控制面同时拿到两者，
+   本复现的文件+轮询近似做不到，故默认关闭、诚实声明。
+3. **进程树冻结无回归**：v5 krex K4 与 v2 基线吞吐/P 均在噪声内
+   （101.59 vs 104.64 cmds/min，6.0% vs 6.2%），冻结语义更完备。
 
 **结论（诚实）**：
 
@@ -301,6 +351,13 @@ bash run_all2.sh          # 选流(~25min)+15配置矩阵+微基准+Fig.12+分�
 $PY run_resume2.sh        # （如需）测量窗静默修复后的受染配置重跑
 bash run_shim_matrix.sh   # v4 调用级 shim K4/K8（各 ~80s）
 bash run_shim_park.sh && bash run_shim_fz.sh && bash run_shim_np.sh  # 归因消融
+# v5：提交全覆盖 shim + 显存准入（先 make 重编 libcuda_shim.so）
+$PY run_krex.py run --mode shim --concurrency 4 \
+    --stream runs/main2/stream.json --outdir runs/v5_shim_K4_final
+KREX_SHIM_WATCHER=1 $PY run_krex.py run --mode shim --concurrency 4 \
+    --stream runs/main2/stream.json --outdir runs/v5_shim_K4_watch
+$PY run_krex.py run --mode krex --concurrency 8 --admission \
+    --stream runs/main2/stream.json --outdir runs/v5_krex_K8_adm
 $PY compare_shim.py       # 跨 root 对比 -> runs/shim_compare.json
 ~/miniconda3/envs/holekv/bin/python plot.py --root runs/main2   # 图表
 ```
@@ -315,7 +372,7 @@ summary.json, analysis.txt, ctxcreate/, forwarding/, figs/*.png}`。
 | 文件 | 职责 |
 |---|---|
 | `region.py` | 区域独占运行时（gate/drain/freeze/pin/epoch/恢复，shim/shim_fz 模式） |
-| `cuda_shim.c` | v4 gate 模式 LD_PRELOAD shim：dlsym hook + 调用级阻塞（含 v3 转发环） |
+| `cuda_shim.c` | v4/v5 gate 模式 LD_PRELOAD shim：dlsym hook + 调用级阻塞（v5 全提交覆盖 + opt-in drain watcher；含 v3 转发环） |
 | `gatepage.py` | gate 状态 shm 页（holder_pid + epoch） |
 | `compare_shim.py` | v4 跨 root 对比（shim 变体 vs main2 基线） |
 | `shmring.py` | SPSC 共享内存环形 RPC（异步提交 + spin-park） |
@@ -323,7 +380,7 @@ summary.json, analysis.txt, ctxcreate/, forwarding/, figs/*.png}`。
 | `client.py` | 每命令客户端进程（CPU 准备 + 异步转发，无 torch） |
 | `native_worker.py` | E2 基线：每命令新进程（测量窗保温静默） |
 | `warmer.py` | 双时钟保温（SM+显存），测量窗静默，可 drain/冻结 |
-| `run_krex.py` | dispatcher：选流 + 实验驱动 + 看门狗 + 退役替换 |
+| `run_krex.py` | dispatcher：选流 + 实验驱动 + 看门狗 + 退役替换（v5：--admission 共享预算 backfill 准入） |
 | `analyze.py` | Q1–Q4 + 分位数/CDF/tau-b/命令画像 |
 | `bench_ctxcreate.py` | Fig.2c context 创建串行化微基准 |
 | `run_forwarding.py` | Fig.12 保护/转发开销实验 |
